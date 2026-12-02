@@ -819,6 +819,25 @@ impl<SE: extensions::ShellExtensions> Shell<SE> {
         self.local_option_saves.truncate(mark);
     }
 
+    /// Leaves every command that was running when the embedder stopped it before it returned,
+    /// as bash's `throw_to_top_level` does after SIGINT at an interactive prompt: no loop
+    /// encloses the next command, the `set -o` options that `local -` saved come back, and the
+    /// state that a function body or a sourced script sets aside while it runs is reset. Call
+    /// frames and variable scopes need nothing here: their guards pop them as the stopped
+    /// command is dropped.
+    pub fn return_to_top_level(&mut self) {
+        self.loop_depth = 0;
+        self.restore_local_options(0);
+        self.alias_scope = None;
+        self.no_fork = crate::interp::NoFork::default();
+        self.no_fork_call = false;
+        self.exec_last = None;
+        self.status_before_return = None;
+        self.nameref_warnings = None;
+        self.pending_input = None;
+        self.command_unit = None;
+    }
+
     /// Whether a trap handler is running.
     pub fn running_trap_handler(&self) -> bool {
         self.call_stack
@@ -1153,6 +1172,35 @@ mod tests {
 
         shell.restore_command_status(while_unset);
         assert_eq!(shell.env_str("_"), None);
+
+        Ok(())
+    }
+
+    /// A command stopped before it returned leaves no loop, `local -` save or function state
+    /// behind once the shell returns to its top level.
+    #[tokio::test]
+    async fn return_to_top_level_leaves_the_stopped_command() -> Result<(), error::Error> {
+        let mut shell = Shell::builder()
+            .profile(ProfileLoadBehavior::Skip)
+            .rc(RcLoadBehavior::Skip)
+            .build()
+            .await?;
+
+        shell.save_options_locally();
+        shell.options.treat_unset_variables_as_error = true;
+        shell.loop_depth = 2;
+        shell.alias_scope = Some(std::sync::Arc::new(HashMap::new()));
+        shell.no_fork_call = true;
+        shell.status_before_return = Some(3);
+
+        shell.return_to_top_level();
+
+        assert!(!shell.options.treat_unset_variables_as_error);
+        assert!(shell.local_option_saves.is_empty());
+        assert_eq!(shell.loop_depth, 0);
+        assert!(shell.alias_scope.is_none());
+        assert!(!shell.no_fork_call);
+        assert_eq!(shell.status_before_return, None);
 
         Ok(())
     }
