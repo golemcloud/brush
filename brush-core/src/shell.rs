@@ -867,8 +867,11 @@ impl<SE: extensions::ShellExtensions> Shell<SE> {
     /// it names the file the function came from (`environment` for one imported from the
     /// environment). `source`/`.` does not itself change `$0` (see
     /// [`Self::current_shell_name`]), but bash's own diagnostics from within a sourced file are
-    /// still that file's name, not `$0`.
+    /// still that file's name, not `$0`. An interactive shell always names itself (`$0`).
     pub fn diagnostic_name(&self) -> String {
+        if self.options.interactive {
+            return self.name.clone().unwrap_or_else(|| "bash".to_owned());
+        }
         // As bash's: `BASH_SOURCE[0]`, the source of the running function or script, else `$0`.
         for frame in self.call_stack.iter() {
             match &frame.frame_type {

@@ -82,8 +82,8 @@ impl builtins::Command for ExecCommand {
             // Bash's own wording for a target `exec` cannot find ("exec: NAME: not found")
             // differs from the generic "command not found" the `command` builtin below produces
             // for an ordinary lookup failure; a path it cannot run is named alone ("PATH: No such
-            // file or directory"). A failed `exec` ends a non-interactive shell, unless `execfail`
-            // is set and the shell is no subshell, as in bash.
+            // file or directory"). A failed `exec` ends the shell, unless the shell is no subshell
+            // and is interactive or has `execfail` set, as in bash.
             let diagnostic_prefix = context.shell.diagnostic_prefix();
             let mut stderr = context.params.stderr(context.shell);
             let shell = context.shell;
@@ -110,7 +110,9 @@ impl builtins::Command for ExecCommand {
                     };
                     let _ = writeln!(stderr, "{diagnostic_prefix}{message}");
                     let result = brush_core::ExecutionResult::new(exit_code.into());
-                    if shell.options().exit_on_exec_fail && !shell.in_subshell_environment() {
+                    if (shell.options().exit_on_exec_fail || shell.options().interactive)
+                        && !shell.in_subshell_environment()
+                    {
                         return Ok(result);
                     }
                     result
