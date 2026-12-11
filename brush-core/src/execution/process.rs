@@ -188,6 +188,10 @@ pub(super) struct ProcessState {
     stopped: Cell<bool>,
     /// A background job's process, which starts ignoring INT and QUIT once it runs.
     background: Cell<bool>,
+    /// Signals this process itself drops while their disposition is the default, as an
+    /// interactive bash drops TERM and QUIT. Unlike an ignored disposition, the processes it
+    /// starts do not inherit it, and a trap set for the signal still runs.
+    shell_ignores: Cell<u128>,
     started: Cell<bool>,
     /// Whether its body is being polled now, so processes nested in it run inside that poll.
     polling: Cell<bool>,
@@ -212,6 +216,7 @@ impl ProcessState {
             terminated: Cell::new(None),
             stopped: Cell::new(false),
             background: Cell::new(false),
+            shell_ignores: Cell::new(0),
             started: Cell::new(false),
             polling: Cell::new(false),
             pending: RefCell::new(Vec::new()),
@@ -240,6 +245,7 @@ impl ProcessState {
                 self.stopped.set(false);
             }
             match self.dispositions.get().get(signal) {
+                PipeDisposition::Default if self.shell_ignores.get() & (1_u128 << signal) != 0 => {}
                 PipeDisposition::Default => match default_action(signal) {
                     DefaultAction::Terminate => {
                         if self.terminated.get().is_none() {
@@ -570,6 +576,21 @@ impl NumberedProcess {
     #[must_use]
     pub fn in_background(self) -> Self {
         self.state.background.set(true);
+        self
+    }
+
+    /// Makes this process drop `signals` while their disposition is the default, as an
+    /// interactive bash drops TERM and QUIT for itself. The processes it starts do not inherit
+    /// this, and a trap set for one of the signals still runs. KILL and STOP are never dropped.
+    #[must_use]
+    pub fn ignoring_for_itself(self, ignored: &[u8]) -> Self {
+        let mask = ignored
+            .iter()
+            .filter(|&&signal| {
+                signal != signals::KILL && signal != signals::STOP && signal <= signals::MAX
+            })
+            .fold(0_u128, |mask, &signal| mask | (1_u128 << signal));
+        self.state.shell_ignores.set(mask);
         self
     }
 
@@ -1214,6 +1235,61 @@ mod tests {
             );
             assert_eq!(u8::from(result.unwrap().exit_code), 3);
             assert_eq!(u8::from(early_result.unwrap().exit_code), 130);
+        });
+    }
+
+    #[test]
+    fn a_process_can_ignore_a_signal_for_itself_only() {
+        run(async {
+            let table = ProcessTable::new(10, 11);
+            let shell = table.allocate(10, "shell".into());
+            let child = table.allocate(shell, "child".into());
+            let process = NumberedProcess::register(&table, shell, Dispositions::default())
+                .ignoring_for_itself(&[signals::TERM, signals::QUIT]);
+            let result = process
+                .run(async {
+                    // The process it starts keeps the default: TERM ends it.
+                    let child_process = NumberedProcess::register(
+                        &table,
+                        child,
+                        inherited_dispositions(PipeDisposition::Default),
+                    );
+                    assert!(signal_process(&table, child, signals::TERM));
+                    let child_result = child_process
+                        .run(async { Ok(ExecutionResult::success()) })
+                        .await;
+                    assert_eq!(u8::from(child_result.unwrap().exit_code), 143);
+                    // The process itself drops TERM and QUIT, but not HUP.
+                    for signal in [signals::TERM, signals::QUIT] {
+                        assert!(signal_process(&table, shell, signal));
+                        tokio::task::yield_now().await;
+                    }
+                    Ok(ExecutionResult::new(3))
+                })
+                .await;
+            assert_eq!(u8::from(result.unwrap().exit_code), 3);
+
+            let hup = table.allocate(10, "hup".into());
+            let process = NumberedProcess::register(&table, hup, Dispositions::default())
+                .ignoring_for_itself(&[signals::TERM]);
+            assert!(signal_process(&table, hup, signals::HUP));
+            let result = process.run(async { Ok(ExecutionResult::success()) }).await;
+            assert_eq!(u8::from(result.unwrap().exit_code), 129);
+
+            // A trap set for the signal still runs: its caught disposition wins.
+            let caught = table.allocate(10, "caught".into());
+            let mut dispositions = Dispositions::default();
+            dispositions.set(signals::TERM, PipeDisposition::Caught);
+            let process = NumberedProcess::register(&table, caught, dispositions)
+                .ignoring_for_itself(&[signals::TERM]);
+            let result = process
+                .run(async {
+                    assert!(signal_process(&table, caught, signals::TERM));
+                    assert_eq!(take_pending_trap(|_| false), Some(signals::TERM));
+                    Ok(ExecutionResult::success())
+                })
+                .await;
+            assert_eq!(u8::from(result.unwrap().exit_code), 0);
         });
     }
 
