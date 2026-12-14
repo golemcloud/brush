@@ -94,6 +94,9 @@ impl builtins::Command for ExecCommand {
                 command_name: context.command_name,
                 params: context.params,
             };
+            // Bash stops ignoring signals for itself before it execs, so the program takes TERM
+            // and QUIT sent to the shell; a failed exec that keeps the shell ignores them again.
+            let ignoring = brush_core::execution::process::take_ignoring_for_itself();
             let mut result = match command.execute(inner).await {
                 Ok(result) => result,
                 Err(error) => {
@@ -113,6 +116,7 @@ impl builtins::Command for ExecCommand {
                     if (shell.options().exit_on_exec_fail || shell.options().interactive)
                         && !shell.in_subshell_environment()
                     {
+                        ignoring.restore();
                         return Ok(result);
                     }
                     result
