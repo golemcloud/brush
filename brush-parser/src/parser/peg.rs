@@ -919,8 +919,7 @@ fn push_without_line_continuations(
     while let Some(c) = rest.chars().next() {
         let quote = quotes.last().copied();
         let expansion = if c == '$' && matches!(quote, None | Some(Quote::Double)) {
-            let in_arithmetic = body == Some(ExpansionBody::Arithmetic);
-            crate::tokenizer::dollar_expansion_extent(rest, in_arithmetic, options)
+            crate::tokenizer::dollar_expansion_extent(rest, options)
                 .ok()
                 .flatten()
         } else if matches!(c, '<' | '>')

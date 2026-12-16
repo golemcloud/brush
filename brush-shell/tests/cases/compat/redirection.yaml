@@ -162,6 +162,13 @@ cases:
     stdin: |
       ( : $(echo hi >&3); ) 3>output.txt
 
+  - name: "Expansions in a command don't see its redirections"
+    stdin: |
+      f() { echo </dev/null "[$(cat)]"; }
+      echo stdin-data | f
+      g() { x="[$(cat)]" </dev/null; echo "$x"; }
+      echo stdin-data | g
+
   - name: "Redirection failure"
     ignore_stderr: true
     stdin: |

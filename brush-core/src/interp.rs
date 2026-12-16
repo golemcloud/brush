@@ -2808,7 +2808,14 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::SimpleComma
             };
             match result {
                 Ok(result) => Ok(result),
-                Err(err) if err.abandons_command() => Err(err),
+                // In an interactive shell a fatal error, such as one in a function the command
+                // called, ends the whole command line, as in bash.
+                Err(err)
+                    if err.abandons_command()
+                        || (err.is_fatal() && parent_shell.options().interactive) =>
+                {
+                    Err(err)
+                }
                 Err(err) => {
                     let _ = parent_shell.display_error(&mut stderr, &err);
 
