@@ -632,8 +632,9 @@ pub fn parse(
 /// How deeply text may nest brackets and substitutions for the word parser, which recurses once
 /// per level. A word built at run time (a subscript from a variable's value, text given to brace
 /// expansion) is not checked before it is parsed, so deeper text fails instead of exhausting the
-/// stack.
-const MAX_NESTING: usize = 128;
+/// stack. It is the tokenizer's bound, so the word parser takes no deeper substitutions than the
+/// tokenizer does; brackets count as levels here too.
+const MAX_NESTING: usize = crate::tokenizer::MAX_EXPANSION_NESTING as usize;
 
 /// Fails text nested deeper than [`MAX_NESTING`] (see [`nesting`]).
 fn check_nesting(text: &str, quotes: bool) -> Result<(), error::WordParseError> {
@@ -646,7 +647,8 @@ fn check_nesting(text: &str, quotes: bool) -> Result<(), error::WordParseError> 
 
 /// The deepest nesting of brackets and substitutions in `text`, found in one pass without
 /// recursing: `$(`, `${` and `$[` count everywhere, other brackets outside double quotes. With
-/// `quotes`, single-quoted text is skipped; otherwise (a here-document body) quotes are text.
+/// `quotes`, single-quoted text is skipped; otherwise (a here-document body or arithmetic text)
+/// quotes and other brackets are text until a `$(`, `${` or `$[` opens.
 fn nesting(text: &str, quotes: bool) -> usize {
     let bytes = text.as_bytes();
     // The closing bracket each open level waits for; `"` marks double quotes, which do not nest.
@@ -655,6 +657,7 @@ fn nesting(text: &str, quotes: bool) -> usize {
     let mut index = 0;
     while index < bytes.len() {
         let quoted = open.last() == Some(&b'"');
+        let quotes = quotes || !open.is_empty();
         match bytes[index] {
             b'\\' => index += 1,
             b'$' if matches!(bytes.get(index + 1), Some(b'(' | b'{' | b'[')) => {
@@ -672,7 +675,7 @@ fn nesting(text: &str, quotes: bool) -> usize {
                     index += 1;
                 }
             }
-            byte @ (b'(' | b'{' | b'[') if !quoted => {
+            byte @ (b'(' | b'{' | b'[') if quotes && !quoted => {
                 open.push(closing_bracket(byte));
                 depth += 1;
             }
@@ -753,97 +756,21 @@ fn comment_hides_close(expr: &str) -> bool {
 }
 
 /// The command of the command substitution at the start of `text` (just after its `$(`) and how
-/// many bytes of `text` it takes through its `)`, when it is closed and its command parses.
+/// many bytes of `text` it takes through its `)`, when it is closed and its command parses. A
+/// here-document the command leaves open does not stop it: bash only warns about one.
 fn heredoc_command<'a>(text: &'a str, options: &ParserOptions) -> Option<(&'a str, usize)> {
     let len =
         crate::tokenizer::command_substitution_len(text, &options.tokenizer_options()).ok()?;
     let command = text.get(..len.checked_sub(1)?)?;
     let mut reader = std::io::BufReader::new(command.as_bytes());
-    crate::Parser::new(&mut reader, options)
-        .parse_program()
-        .ok()
-        .map(|_| (command, len))
-}
-
-/// The length of the text starting with a here-document operator (`<<TAG`, `<<-TAG`) in a
-/// command's text, through the rest of its line and the body of every here-document on that line,
-/// each up to its delimiter line. `None` when the text does not start with one, or when the
-/// command's text ends on that line (a `)` closing it) so there is no body to take.
-fn here_documents_len(text: &str) -> Option<usize> {
-    if !text.starts_with("<<") || text.starts_with("<<<") {
-        return None;
+    match crate::Parser::new(&mut reader, options).parse_program() {
+        Ok(_)
+        | Err(error::ParseError::Tokenizing {
+            inner: crate::tokenizer::TokenizerError::UnterminatedHereDocuments(_),
+            ..
+        }) => Some((command, len)),
+        Err(_) => None,
     }
-    let bytes = text.as_bytes();
-    let mut delimiters = vec![];
-    let mut index = 0;
-    let mut depth = 0_usize;
-    // The operators and tags on the line, and the rest of it up to its newline.
-    while index < bytes.len() && bytes[index] != b'\n' {
-        match bytes[index] {
-            b'<' if bytes.get(index + 1) == Some(&b'<') && bytes.get(index + 2) != Some(&b'<') => {
-                index += 2;
-                let strip = bytes.get(index) == Some(&b'-');
-                index += usize::from(strip);
-                while matches!(bytes.get(index), Some(b' ' | b'\t')) {
-                    index += 1;
-                }
-                let start = index;
-                let mut quote = None;
-                while let Some(&byte) = bytes.get(index) {
-                    match quote {
-                        Some(q) if byte == q => quote = None,
-                        Some(_) => {}
-                        None if byte == b'\'' || byte == b'"' => quote = Some(byte),
-                        None if byte == b'\\' => index += 1,
-                        None if byte.is_ascii_whitespace() || b";&|()<>".contains(&byte) => break,
-                        None => {}
-                    }
-                    index += 1;
-                }
-                let tag = text.get(start..index.min(bytes.len()))?;
-                if tag.is_empty() {
-                    return None;
-                }
-                let delimiter: String = tag
-                    .chars()
-                    .filter(|c| !matches!(c, '\'' | '"' | '\\'))
-                    .collect();
-                delimiters.push((delimiter, strip));
-                continue;
-            }
-            b'\\' => index += 1,
-            quote @ (b'\'' | b'"') => {
-                index += 1;
-                while index < bytes.len() && bytes[index] != quote {
-                    index += 1 + usize::from(quote == b'"' && bytes[index] == b'\\');
-                }
-            }
-            b'(' => depth += 1,
-            b')' if depth == 0 => return None,
-            b')' => depth -= 1,
-            _ => {}
-        }
-        index += 1;
-    }
-    // The bodies, in order, each through its delimiter line.
-    index += 1;
-    for (delimiter, strip) in delimiters {
-        while index < bytes.len() {
-            let end = bytes[index..]
-                .iter()
-                .position(|&b| b == b'\n')
-                .map_or(bytes.len(), |end| index + end);
-            let mut line = text.get(index..end)?;
-            if strip {
-                line = line.trim_start_matches('\t');
-            }
-            index = end + 1;
-            if line == delimiter {
-                break;
-            }
-        }
-    }
-    Some(index.min(bytes.len()))
 }
 
 /// Parse a heredoc body, treating `"` and `'` as literal characters.
@@ -1073,13 +1000,13 @@ peg::parser! {
             start_index:position!() piece:process_substitution() end_index:position!() {
                 WordPieceWithSource { piece, start_index, end_index }
             } /
-            word_piece_with_source(<stop_or_process_substitution(<stop_condition()>)>, false /*in_command*/)
+            word_piece_with_source(<stop_or_process_substitution(<stop_condition()>)>)
 
         rule process_substitution() -> WordPiece =
-            "<(" c:command() ")" {
+            "<(" c:command_substitution_body() ")" {
                 WordPiece::ProcessSubstitution(ast::ProcessSubstitutionKind::Read, c.to_owned())
             } /
-            ">(" c:command() ")" {
+            ">(" c:command_substitution_body() ")" {
                 WordPiece::ProcessSubstitution(ast::ProcessSubstitutionKind::Write, c.to_owned())
             }
 
@@ -1102,7 +1029,7 @@ peg::parser! {
 
         // Parses text that is not considered to contain a brace expression.
         rule non_brace_expr_text<T>(stop_condition: rule<T>) -> () =
-            !"{" word_piece(<['{'] {} / stop_condition() {}>, false) {} /
+            !"{" word_piece(<['{'] {} / stop_condition() {}>) {} /
             !brace_expr() !stop_condition() "{" {}
 
         // Parses a complete brace expression, with no prefix or suffix.
@@ -1190,13 +1117,15 @@ peg::parser! {
             // Likewise a subscript's brackets, wherever the subscript starts (`++a[0]`, `z>=a[1]`),
             // so its `]` does not end a `$[...]`.
             "[" arithmetic_word_plus_right_bracket() {} /
-            // This branch handles the case where we have an array element name with square brackets,
-            // which may (legitimately) contain the stop condition.
+            // An array subscript may contain the stop condition. Other brackets are left
+            // as text, so malformed arithmetic doesn't fall back to command substitution.
             array_element_name() {} /
             // This branch matches any standard piece of a word, stopping as soon as we reach
             // either the overall stop condition *OR* an opening parenthesis or bracket. We add
             // the latter conditions to ensure that *we* handle matching them.
-            !"(" word_piece(<param_rule_or_open_paren(<stop_condition()>)>, false /*in_command*/) {}
+            !"(" word_piece(<param_rule_or_open_paren(<stop_condition()>)>) {} /
+            // A `[` that no `]` closes is text, so malformed arithmetic stays arithmetic.
+            "[" {}
 
         // This is a helper rule that matches either the provided stop condition or an opening
         // parenthesis or bracket.
@@ -1214,12 +1143,12 @@ peg::parser! {
         rule arithmetic_word_plus_right_bracket() =
             arithmetic_word(<[']']>) "]"
 
-        rule word_piece_with_source<T>(stop_condition: rule<T>, in_command: bool) -> WordPieceWithSource =
-            start_index:position!() piece:word_piece(<stop_condition()>, in_command) end_index:position!() {
+        rule word_piece_with_source<T>(stop_condition: rule<T>) -> WordPieceWithSource =
+            start_index:position!() piece:word_piece(<stop_condition()>) end_index:position!() {
                 WordPieceWithSource { piece, start_index, end_index }
             }
 
-        rule word_piece<T>(stop_condition: rule<T>, in_command: bool) -> WordPiece =
+        rule word_piece<T>(stop_condition: rule<T>) -> WordPiece =
             // Rules that match quoted text.
             s:double_quoted_sequence() { WordPiece::DoubleQuotedSequence(s) } /
             s:single_quoted_literal_text() { WordPiece::SingleQuotedText(s.to_owned()) } /
@@ -1233,7 +1162,7 @@ peg::parser! {
             enabled_tilde_expr_after_colon() /
             enabled_tilde_expr_after_assignment_equals() /
             // Finally, match unquoted literal text.
-            unquoted_literal_text(<stop_condition()>, in_command)
+            unquoted_literal_text(<stop_condition()>)
 
         rule dollar_sign_word_piece() -> WordPiece =
             arithmetic_expansion() /
@@ -1270,13 +1199,10 @@ peg::parser! {
         rule ansi_c_quoted_text() -> &'input str =
             r"$'" inner:$((r"\\" / r"\'" / [^'\''])*) r"'" { inner }
 
-        rule unquoted_literal_text<T>(stop_condition: rule<T>, in_command: bool) -> WordPiece =
-            s:$(unquoted_literal_text_piece(<stop_condition()>, in_command)+) { WordPiece::Text(s.to_owned()) }
+        rule unquoted_literal_text<T>(stop_condition: rule<T>) -> WordPiece =
+            s:$(unquoted_literal_text_piece(<stop_condition()>)+) { WordPiece::Text(s.to_owned()) }
 
-        // TODO(parser): Find a way to remove the special-case logic for extglob + subshell commands
-        rule unquoted_literal_text_piece<T>(stop_condition: rule<T>, in_command: bool) =
-            is_true(in_command) extglob_pattern() /
-            is_true(in_command) subshell_command() /
+        rule unquoted_literal_text_piece<T>(stop_condition: rule<T>) =
             !stop_condition() !normal_escape_sequence() !enabled_tilde_expr_after_colon() !enabled_tilde_expr_after_assignment_equals() [^'\'' | '\"' | '$' | '`'] {}
 
         rule enabled_tilde_expr_after_colon() -> WordPiece =
@@ -1307,22 +1233,11 @@ peg::parser! {
             }
         }}
 
-        rule is_true(value: bool) = &[_] {? if value { Ok(()) } else { Err("not true") } }
-
-        rule extglob_pattern() =
-            ("@" / "!" / "?" / "+" / "*") "(" extglob_body_piece()* ")" {}
-
-        rule extglob_body_piece() =
-            word_piece(<[')']>, true /*in_command*/) {}
-
-        rule subshell_command() =
-            "(" command() ")" {}
-
         rule double_quoted_text() -> WordPiece =
             s:double_quote_body_text() { WordPiece::Text(s.to_owned()) }
 
         rule double_quote_body_text() -> &'input str =
-            $((!double_quoted_escape_sequence() !dollar_sign_word_piece() [^'\"'])+)
+            $((!double_quoted_escape_sequence() !dollar_sign_word_piece() !expansion_opener() [^'\"'])+)
 
         // Heredoc body parsing: like double-quoted content, but " and ' are literal characters.
         pub(crate) rule unexpanded_heredoc_word() -> Vec<WordPieceWithSource> =
@@ -1449,11 +1364,15 @@ peg::parser! {
 
         // TODO(parser): Deal with fact that there may be a quoted word or escaped closing brace chars.
         // TODO(parser): Improve on how we handle a '$' not followed by a valid variable name or parameter.
+        // Cached: each `${...}` can match any of ~20 parameter expression forms, and a failure
+        // within one (e.g., an unterminated `$(`) would otherwise be re-discovered by every form
+        // at every enclosing level, taking time exponential in the nesting depth.
+        #[cache]
         rule parameter_expansion() -> WordPiece =
-            "${|" c:$(funsub_piece()*) "}" {
+            "${|" c:function_substitution_body() "}" {
                 WordPiece::ParameterExpansion(ParameterExpr::FunctionSubstitution { command: c.to_owned(), reply: true })
             } /
-            "${" &[' ' | '\t' | '\n'] c:$(funsub_piece()*) "}" {
+            "${" &[' ' | '\t' | '\n'] c:function_substitution_body() "}" {
                 WordPiece::ParameterExpansion(ParameterExpr::FunctionSubstitution { command: c.to_owned(), reply: false })
             } /
             "${" e:parameter_expression() "}" {
@@ -1470,7 +1389,7 @@ peg::parser! {
             "$" parameter:unbraced_parameter() {
                 WordPiece::ParameterExpansion(ParameterExpr::Parameter { parameter, indirect: false })
             } /
-            "$" !['\''] {
+            !expansion_opener() "$" !['\''] {
                 WordPiece::Text("$".to_owned())
             }
 
@@ -1481,6 +1400,12 @@ peg::parser! {
              "'" [^'\'']* "'" /
              "\"" ("\\" [_] / [^'"'])* "\"" /
              [^'{' | '}' | '\\' | '\'' | '"'])*
+
+        // As in bash, these always start an expansion, whose end the tokenizer finds (so it
+        // always does, in a word the tokenizer accepted). If none parses, the text is malformed
+        // (e.g., unterminated, or nested too deeply), so its `$` mustn't be taken as literal text.
+        // TODO(expansion): #540: the same holds for `${`, which is still taken as text.
+        rule expansion_opener() = "$" ['(' | '[']
 
         rule parameter_expression() -> ParameterExpr =
             // `${#?}`, `${#-}`, `${##}` and `${#@}` are the lengths of those special parameters.
@@ -1641,62 +1566,35 @@ peg::parser! {
             $(!['0'..='9'] ['_' | '0'..='9' | 'a'..='z' | 'A'..='Z']+)
 
         pub(crate) rule command_substitution() -> WordPiece =
-            "$(" c:command() ")" { WordPiece::CommandSubstitution(c.to_owned()) } /
+            "$(" c:command_substitution_body() ")" { WordPiece::CommandSubstitution(c.to_owned()) } /
             "`" c:backquoted_command(false) "`" { WordPiece::BackquotedCommandSubstitution(c) }
 
         // Inside double quotes, a backslash in backquotes also escapes a double quote.
         rule double_quoted_command_substitution() -> WordPiece =
-            "$(" c:command() ")" { WordPiece::CommandSubstitution(c.to_owned()) } /
+            "$(" c:command_substitution_body() ")" { WordPiece::CommandSubstitution(c.to_owned()) } /
             "`" c:backquoted_command(true) "`" { WordPiece::BackquotedCommandSubstitution(c) }
 
-        pub(crate) rule command() -> &'input str =
-            $(command_piece()*)
-
-        // Text runs stop at blanks and separators, so each word of the command is a piece of its
-        // own and a `case` command is seen where it starts.
-        pub(crate) rule command_piece() -> () =
-            here_documents() {} /
-            case_command() {} /
-            word_piece(<command_piece_stop()>, true /*in_command*/) {} /
-            ([' ' | '\t' | '\n' | ';' | '&' | '|'])+ {} /
-            ['\'' | '`'] {}
-
-        rule command_piece_stop() -> () = [')' | ' ' | '\t' | '\n' | ';' | '&' | '|'] {}
-
-        // A case command, whose patterns end in `)`, taken whole through its `esac` (bash reads
-        // a substitution as a command).
-        rule case_command() =
-            "case" &keyword_end() (!("esac" keyword_end()) case_command_piece())* "esac" &keyword_end()
-
-        rule case_command_piece() =
-            here_documents() {} /
-            case_command() /
-            word_piece(<case_command_stop()>, true /*in_command*/) {} /
-            [_] {}
-
-        rule case_command_stop() -> () = [')' | '(' | ' ' | '\t' | '\n' | ';' | '&' | '|'] {}
-
-        rule keyword_end() = [' ' | '\t' | '\n' | ';' | ')' | '&' | '|'] / ![_]
-
-        // A here-document operator in a command's text, taken with the rest of its line and the
-        // body of each here-document on that line, whose parentheses and quotes are text.
-        rule here_documents() = #{|input, pos| {
-            match input.get(pos..).and_then(here_documents_len) {
-                Some(len) => peg::RuleResult::Matched(pos + len, ()),
-                None => peg::RuleResult::Failed,
+        // The tokenizer already has the logic to find where the command ends (e.g., skipping
+        // over here-doc bodies), so we leverage it here. `pos` and `body.len()` are both
+        // byte offsets.
+        rule command_substitution_body() -> &'input str = #{|input, pos| {
+            let rest = input.split_at(pos).1;
+            match crate::tokenizer::command_substitution_body(rest, &parser_options.tokenizer_options()) {
+                Ok(body) => peg::RuleResult::Matched(pos + body.len(), body),
+                Err(_) => peg::RuleResult::Failed,
             }
         }}
 
-        // A piece of the command in `${ command; }`, which ends at a `}` that closes no brace
-        // group or brace expression of its own.
-        rule funsub_piece() =
-            here_documents() {} /
-            case_command() /
-            "{" (!"}" funsub_piece())* "}" {} /
-            word_piece(<funsub_stop()>, true /*in_command*/) {} /
-            [' ' | '\t' | '\n' | ';' | '&' | '|' | '(' | ')'] {}
+        // As for `$(...)`, the tokenizer finds where the command in `${ command; }` ends.
+        rule function_substitution_body() -> &'input str = #{|input, pos| {
+            let rest = input.split_at(pos).1;
+            match crate::tokenizer::function_substitution_body(rest, &parser_options.tokenizer_options()) {
+                Ok(body) => peg::RuleResult::Matched(pos + body.len(), body),
+                Err(_) => peg::RuleResult::Failed,
+            }
+        }}
 
-        rule funsub_stop() -> () = ['{' | '}' | ' ' | '\t' | '\n' | ';' | '&' | '|'] {}
+        rule is_true(value: bool) = &[_] {? if value { Ok(()) } else { Err("not true") } }
 
         // As in bash, a backslash in backquotes escapes only `$`, a backquote and a backslash
         // (and, inside double quotes, a double quote); the command is the text left.
@@ -1721,7 +1619,17 @@ peg::parser! {
             }
 
         rule legacy_arithmetic_expansion() -> WordPiece =
-            "$[" e:$(arithmetic_word(<"]">)) "]" { WordPiece::ArithmeticExpression(ast::UnexpandedArithmeticExpr { value: e.to_owned() } ) }
+            "$[" e:legacy_arithmetic_expansion_body() "]" { WordPiece::ArithmeticExpression(ast::UnexpandedArithmeticExpr { value: e.to_owned() } ) }
+
+        // Reuse the tokenizer's iterative bracket counting rather than recursively parsing
+        // each bracket in the expression. As with command substitutions, preserve the source.
+        rule legacy_arithmetic_expansion_body() -> &'input str = #{|input, pos| {
+            let rest = input.split_at(pos).1;
+            match crate::tokenizer::legacy_arithmetic_expansion_body(rest, &parser_options.tokenizer_options()) {
+                Ok(body) => peg::RuleResult::Matched(pos + body.len(), body),
+                Err(_) => peg::RuleResult::Failed,
+            }
+        }}
 
         rule substring_offset() -> ast::UnexpandedArithmeticExpr =
             s:$(arithmetic_word(<[':' | '}']>)) { ast::UnexpandedArithmeticExpr { value: s.to_owned() } }
@@ -1919,7 +1827,9 @@ mod tests {
             super::nesting("a[(1+(2))] ${x:-$(y)} \"((\" '((('", true),
             3
         );
-        assert_eq!(super::nesting("'((('", false), 3);
+        assert_eq!(super::nesting("'((('", false), 0);
+        assert_eq!(super::nesting("$(a '(((' \"[\") ${b}", false), 1);
+        assert_eq!(super::nesting(&"print(\"[\") $x\n".repeat(200), false), 0);
         assert_eq!(super::nesting(&"${a} (b) ".repeat(500), true), 1);
         let deep = format!("a[{}1{}]", "(".repeat(10000), ")".repeat(10000));
         assert!(matches!(
@@ -1996,6 +1906,14 @@ mod tests {
             ),
             ("$(cat <<A | tr a b\n)(\nA\n)", "cat <<A | tr a b\n)(\nA\n"),
             ("$(cat <<<'(' )", "cat <<<'(' "),
+            // The delimiter is the tag with its quotes removed, as the shell removes them.
+            ("$(cat <<E\\\\F\nE\\F\n)", "cat <<E\\\\F\nE\\F\n"),
+            ("$(cat <<'A\"B'\n)\nA\"B\n)", "cat <<'A\"B'\n)\nA\"B\n"),
+            ("$(cat <<\"A'B\"\n)\nA'B\n)", "cat <<\"A'B\"\n)\nA'B\n"),
+            (
+                "$(cat <<\"A\\\\B\"\n)\nA\\B\n)",
+                "cat <<\"A\\\\B\"\n)\nA\\B\n",
+            ),
         ] {
             let pieces = super::parse(word, &ParserOptions::default())?;
             assert_matches!(
@@ -2198,9 +2116,6 @@ mod tests {
 
     #[test]
     fn parse_command_substitution() -> Result<()> {
-        super::expansion_parser::command_piece("echo", &ParserOptions::default())?;
-        super::expansion_parser::command_piece("hi", &ParserOptions::default())?;
-        super::expansion_parser::command("echo hi", &ParserOptions::default())?;
         super::expansion_parser::command_substitution("$(echo hi)", &ParserOptions::default())?;
 
         assert_ron_snapshot!(test_parse("$(echo hi)")?);
@@ -2210,15 +2125,18 @@ mod tests {
 
     #[test]
     fn parse_command_substitution_with_embedded_quotes() -> Result<()> {
-        super::expansion_parser::command_piece("echo", &ParserOptions::default())?;
-        super::expansion_parser::command_piece(r#""hi""#, &ParserOptions::default())?;
-        super::expansion_parser::command(r#"echo "hi""#, &ParserOptions::default())?;
         super::expansion_parser::command_substitution(
             r#"$(echo "hi")"#,
             &ParserOptions::default(),
         )?;
 
         assert_ron_snapshot!(test_parse(r#"$(echo "hi")"#)?);
+        Ok(())
+    }
+
+    #[test]
+    fn parse_command_substitution_with_multibyte_chars() -> Result<()> {
+        assert_ron_snapshot!(test_parse("é$(echo “ü”)ñ")?);
         Ok(())
     }
 
@@ -2285,6 +2203,144 @@ mod tests {
     #[test]
     fn parse_arithmetic_expansion_with_parens() -> Result<()> {
         assert_ron_snapshot!(test_parse("$((((1+2)*3)))")?);
+        Ok(())
+    }
+
+    #[test]
+    fn parse_arithmetic_expansion_with_unmatched_brackets() -> Result<()> {
+        // Invalid arithmetic must stay arithmetic, rather than fall back to executing
+        // the expression as a command substitution.
+        for expr in ["echo unexpected [", "1[", "a[1", "[ ["] {
+            let word = std::format!("$(({expr}))");
+            let parsed = super::parse(&word, &ParserOptions::default())?;
+            assert_matches!(
+                parsed.as_slice(),
+                [WordPieceWithSource { piece: WordPiece::ArithmeticExpression(e), .. }] if e.value == expr,
+                "for {word:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parse_arithmetic_expansion_with_deep_brackets() -> Result<()> {
+        // Brackets in the expression must not grow the word parser's call stack. Up to
+        // `MAX_NESTING`, arithmetic evaluation can reject this expression after its boundaries
+        // are found; past it, the word is refused before it is parsed.
+        let expr = |depth| std::format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
+        for (open, close) in [("$((", "))"), ("$[", "]")] {
+            // `$((` opens two levels, `$[` one.
+            let shallow = expr(super::MAX_NESTING - 2);
+            let word = std::format!("{open}{shallow}{close}");
+            let parsed = super::parse(&word, &ParserOptions::default())?;
+            assert_matches!(
+                parsed.as_slice(),
+                [WordPieceWithSource { piece: WordPiece::ArithmeticExpression(e), .. }] if e.value == shallow
+            );
+            let word = std::format!("{open}{}{close}", expr(15_000));
+            assert_matches!(
+                super::parse(&word, &ParserOptions::default()),
+                Err(error::WordParseError::NestedTooDeeply)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parse_legacy_arithmetic_expansion_with_array_subscripts() -> Result<()> {
+        for (word, expr) in [
+            ("$[a[1]]", "a[1]"),
+            ("$[ a[1] + 1 ]", " a[1] + 1 "),
+            ("$[ a[ a[0] ] ]", " a[ a[0] ] "),
+            ("$[ a[$[1]] + $(printf 2) ]", " a[$[1]] + $(printf 2) "),
+            ("$[ 'é]' ]", " 'é]' "),
+            ("$[ \\] ]", " \\] "),
+        ] {
+            let parsed = super::parse(word, &ParserOptions::default())?;
+            assert_matches!(
+                parsed.as_slice(),
+                [WordPieceWithSource { piece: WordPiece::ArithmeticExpression(e), .. }] if e.value == expr,
+                "for {word:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether a here-document body holds an expansion that fails when the body is expanded.
+    fn has_bad_substitution(body: &str) -> bool {
+        super::parse_heredoc(body, &ParserOptions::default()).is_ok_and(|pieces| {
+            pieces.iter().any(|p| {
+                matches!(
+                    p.piece,
+                    WordPiece::ParameterExpansion(ParameterExpr::BadSubstitution { .. })
+                )
+            })
+        })
+    }
+
+    #[test]
+    fn parse_malformed_expansions_as_errors() {
+        // As in bash, a `$` before `(` or `[` always starts an expansion; if none parses, the
+        // text is malformed, not literal text. In a here-document body, bash reports it when it
+        // expands the body.
+        let options = ParserOptions::default();
+        for word in ["a$(echo", "\"$(echo\"", "$((1 +", "$[1 +", "\"a $[1 + b\""] {
+            assert!(super::parse(word, &options).is_err(), "for {word:?}");
+        }
+        for body in [
+            "a $(echo hi\n",
+            "a $(echo 'b) c\n",
+            "a $((1 + b\n",
+            "a $[1 + b\n",
+        ] {
+            assert!(has_bad_substitution(body), "for {body:?}");
+        }
+    }
+
+    #[test]
+    fn parse_malformed_expansions_nested_in_parameter_expansions_quickly() {
+        // Each `${...}` can match any of ~20 parameter expression forms; unless its parse is
+        // memoized, a failure within (e.g., an unterminated `$(`) is re-discovered by each form,
+        // taking time exponential in the nesting depth.
+        let options = ParserOptions::default();
+        let nested =
+            |inner: &str| std::format!("{}{inner}{}\n", "${x:-".repeat(30), "}".repeat(30));
+        // In a here-document body, the innermost `${...}` is the bad substitution, found when the
+        // default values are expanded.
+        assert!(super::parse_heredoc(&nested("$(echo"), &options).is_ok());
+        assert!(super::parse_heredoc(&nested("$((1 +"), &options).is_ok());
+        assert!(has_bad_substitution("${x:-$(echo}\n"));
+        assert!(has_bad_substitution("${x:-$((1 +}\n"));
+        // The innermost `${...}` is a bad substitution, which bash reports when it expands it.
+        assert!(super::parse(&std::format!("\"{}\"", nested("$[1").trim_end()), &options).is_ok());
+    }
+
+    #[test]
+    fn parse_lone_dollar_signs_as_text() -> Result<()> {
+        let options = ParserOptions::default();
+        for word in [
+            "$", "a$", "$ b", "$%", "\"$\"", "\"a$ b\"", "\"$'x'\"", "${x}$",
+        ] {
+            super::parse(word, &options)?;
+        }
+        super::parse_heredoc("cost: $5 $ $% \"$'x'\" a$\n", &options)?;
+        Ok(())
+    }
+
+    #[test]
+    fn parse_heredoc_with_command_substitutions_nested_too_deeply() -> Result<()> {
+        // Here-doc bodies aren't tokenized along with the script, so the word parser is the
+        // first to find nesting past the tokenizer's limit; that's an error, not literal text.
+        let nested = |depth: u32| {
+            let depth = depth as usize;
+            std::format!("{}:{}\n", "$(".repeat(depth), ")".repeat(depth))
+        };
+        let limit = crate::tokenizer::MAX_EXPANSION_NESTING;
+        let options = ParserOptions::default();
+        super::parse_heredoc(&nested(limit), &options)?;
+        assert!(!has_bad_substitution(&nested(limit)));
+        // Past the limit, the word parser refuses the body before it reads it.
+        assert!(super::parse_heredoc(&nested(limit + 1), &options).is_err());
         Ok(())
     }
 

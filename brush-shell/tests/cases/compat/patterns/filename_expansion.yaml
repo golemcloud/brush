@@ -375,3 +375,10 @@ cases:
       echo "./* : " ./*
       echo ".*  : " .*
       echo "./.*: " ./.*
+
+  - name: "Pathname expansion: extglob containing parameter expansion"
+    stdin: |
+      shopt -s extglob
+      touch x
+      u=x
+      echo @($u) @(a|$u) @(a|${u:-y}) @(a|${v:-x})
