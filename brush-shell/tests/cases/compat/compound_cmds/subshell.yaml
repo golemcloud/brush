@@ -36,3 +36,9 @@ cases:
       echo "Before subshell"
       (exec cat <<<"Hello from exec in subshell")
       echo "After subshell"
+
+  - name: "Nested subshells on one line"
+    stdin: |
+      ( (echo hi) )
+      x=$( ( (echo hi) ) )
+      echo "x=$x"
