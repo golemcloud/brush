@@ -260,6 +260,11 @@ pub struct Shell<SE: extensions::ShellExtensions = extensions::DefaultShellExten
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) local_option_saves: Vec<Vec<(&'static str, bool)>>,
 
+    /// The callers' RETURN traps that the running functions put aside, innermost last (see
+    /// `put_back_return_traps`).
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) return_trap_saves: Vec<crate::traps::TrapHandler>,
+
     /// Parser implementation to use.
     #[cfg_attr(feature = "serde", serde(skip))]
     parser_impl: crate::parser::ParserImpl,
@@ -342,6 +347,7 @@ impl<SE: extensions::ShellExtensions> Clone for Shell<SE> {
             alias_scope: self.alias_scope.clone(),
             status_before_return: None,
             local_option_saves: self.local_option_saves.clone(),
+            return_trap_saves: self.return_trap_saves.clone(),
             parser_impl: self.parser_impl,
             key_bindings: self.key_bindings.clone(),
             history: self.history.clone(),
@@ -819,15 +825,34 @@ impl<SE: extensions::ShellExtensions> Shell<SE> {
         self.local_option_saves.truncate(mark);
     }
 
+    /// Puts back the RETURN traps that the function calls since `mark` put aside, from the
+    /// innermost outward, and forgets them. As when a function returns, each comes back only if
+    /// no RETURN trap is set then.
+    pub(crate) fn put_back_return_traps(&mut self, mark: usize) {
+        while self.return_trap_saves.len() > mark
+            && let Some(saved) = self.return_trap_saves.pop()
+        {
+            if !self.traps.handles(crate::traps::TrapSignal::Return) {
+                self.traps.register_handler(
+                    crate::traps::TrapSignal::Return,
+                    saved.command,
+                    saved.source_info,
+                );
+            }
+        }
+    }
+
     /// Leaves every command that was running when the embedder stopped it before it returned,
     /// as bash's `throw_to_top_level` does after SIGINT at an interactive prompt: no loop
-    /// encloses the next command, the `set -o` options that `local -` saved come back, and the
-    /// state that a function body or a sourced script sets aside while it runs is reset. Call
-    /// frames and variable scopes need nothing here: their guards pop them as the stopped
-    /// command is dropped.
+    /// encloses the next command, the `set -o` options that `local -` saved come back, the
+    /// RETURN traps that the stopped functions put aside come back as when each returns, and the
+    /// state that a function body or a sourced script sets aside while it runs is reset. No
+    /// RETURN trap runs here. Call frames and variable scopes need nothing here: their guards pop
+    /// them as the stopped command is dropped.
     pub fn return_to_top_level(&mut self) {
         self.loop_depth = 0;
         self.restore_local_options(0);
+        self.put_back_return_traps(0);
         self.alias_scope = None;
         self.no_fork = crate::interp::NoFork::default();
         self.no_fork_call = false;
@@ -1180,7 +1205,10 @@ mod tests {
     }
 
     /// A command stopped before it returned leaves no loop, `local -` save or function state
-    /// behind once the shell returns to its top level.
+    /// behind once the shell returns to its top level. The RETURN traps that the stopped
+    /// functions put aside come back from the innermost function outward, as bash puts them back
+    /// after Ctrl+C: when `f` sets its own RETURN trap and calls `g`, and `g` is stopped, `f`'s
+    /// trap comes back and stays, and the top level's trap does not come back.
     #[tokio::test]
     async fn return_to_top_level_leaves_the_stopped_command() -> Result<(), error::Error> {
         let mut shell = Shell::builder()
@@ -1195,6 +1223,12 @@ mod tests {
         shell.alias_scope = Some(std::sync::Arc::new(HashMap::new()));
         shell.no_fork_call = true;
         shell.status_before_return = Some(3);
+        let trap = |command: &str| crate::traps::TrapHandler {
+            command: command.to_owned(),
+            source_info: crate::SourceInfo::default(),
+        };
+        // `f` put aside the top level's trap and set its own; `g` put aside `f`'s and set none.
+        shell.return_trap_saves = vec![trap("echo top"), trap("echo f")];
 
         shell.return_to_top_level();
 
@@ -1204,6 +1238,12 @@ mod tests {
         assert!(shell.alias_scope.is_none());
         assert!(!shell.no_fork_call);
         assert_eq!(shell.status_before_return, None);
+        let return_trap = shell.traps.get_handler(crate::traps::TrapSignal::Return);
+        assert_eq!(
+            return_trap.map(|handler| handler.command.as_str()),
+            Some("echo f")
+        );
+        assert!(shell.return_trap_saves.is_empty());
 
         Ok(())
     }

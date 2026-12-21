@@ -300,6 +300,7 @@ impl<SE: extensions::ShellExtensions> Default for Shell<SE> {
             alias_scope: None,
             status_before_return: None,
             local_option_saves: Vec::new(),
+            return_trap_saves: Vec::new(),
             parser_impl: crate::parser::ParserImpl::default(),
             key_bindings: None,
             history: None,

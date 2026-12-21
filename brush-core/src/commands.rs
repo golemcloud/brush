@@ -1102,27 +1102,25 @@ pub(crate) async fn invoke_shell_function(
     // `break` in a function body does not reach the caller's loops.
     let caller_loop_depth = std::mem::take(&mut context.shell.loop_depth);
     // Unless functions inherit it (`set -T`), the caller's RETURN trap is put aside while the
-    // function runs, as in bash, and comes back when it returns if the function set none.
-    let return_trap = if context
+    // function runs, as in bash, and comes back when it returns if the function set none. The
+    // shell keeps it, so it also comes back when an embedder stops the function.
+    let return_trap_saves = context.shell.return_trap_saves.len();
+    if !context
         .shell
         .options()
         .shell_functions_inherit_debug_and_return_traps
-    {
-        None
-    } else {
-        let saved = context
+        && let Some(saved) = context
             .shell
             .traps()
             .get_handler(traps::TrapSignal::Return)
-            .cloned();
-        if saved.is_some() {
-            context
-                .shell
-                .traps_mut()
-                .remove_handlers(traps::TrapSignal::Return);
-        }
-        saved
-    };
+            .cloned()
+    {
+        context
+            .shell
+            .traps_mut()
+            .remove_handlers(traps::TrapSignal::Return);
+        context.shell.return_trap_saves.push(saved);
+    }
     // `local -` in the body saves the options, which come back when it returns.
     let option_saves = context.shell.local_option_saves.len();
     // The body expands the aliases in effect where the function was defined.
@@ -1162,15 +1160,7 @@ pub(crate) async fn invoke_shell_function(
     if context.shell.traps().handles(traps::TrapSignal::Return) {
         let _ = context.shell.run_return_trap(&context.params).await;
     }
-    if let Some(saved) = return_trap
-        && !context.shell.traps().handles(traps::TrapSignal::Return)
-    {
-        context.shell.traps_mut().register_handler(
-            traps::TrapSignal::Return,
-            saved.command,
-            saved.source_info,
-        );
-    }
+    context.shell.put_back_return_traps(return_trap_saves);
     context.shell.status_before_return = None;
 
     // Get the actual execution result from the body of the function.
