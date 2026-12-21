@@ -1248,6 +1248,85 @@ mod tests {
         Ok(())
     }
 
+    /// A function call that the embedder drops leaves the RETURN traps that it put aside on the
+    /// shell, so `return_to_top_level` puts them back: `f` sets its own RETURN trap and calls `g`,
+    /// which never returns, and once the call is dropped, `f`'s trap comes back.
+    #[tokio::test]
+    async fn return_to_top_level_puts_back_the_return_traps_of_a_dropped_call()
+    -> Result<(), error::Error> {
+        use crate::traps::TrapSignal;
+        let mut shell = Shell::builder()
+            .profile(ProfileLoadBehavior::Skip)
+            .rc(RcLoadBehavior::Skip)
+            .build()
+            .await?;
+        shell.register_builtin(
+            "block",
+            builtins::Registration {
+                execute_func: |_, _| Box::pin(futures::future::pending()),
+                content_func: |_, _, _| Ok(String::new()),
+                disabled: false,
+                special_builtin: false,
+                declaration_builtin: false,
+                execution_boundary: builtins::ExecutionBoundary::Caller,
+            },
+        );
+        shell.register_builtin(
+            "own-return-trap",
+            builtins::Registration {
+                execute_func: |context, _| {
+                    Box::pin(async move {
+                        context.shell.traps_mut().register_handler(
+                            TrapSignal::Return,
+                            "echo f".to_owned(),
+                            "test".into(),
+                        );
+                        Ok(ExecutionResult::success())
+                    })
+                },
+                content_func: |_, _, _| Ok(String::new()),
+                disabled: false,
+                special_builtin: false,
+                declaration_builtin: false,
+                execution_boundary: builtins::ExecutionBoundary::Caller,
+            },
+        );
+        shell.traps_mut().register_handler(
+            TrapSignal::Return,
+            "echo top".to_owned(),
+            "test".into(),
+        );
+        let params = shell.default_exec_params();
+        let source = crate::SourceInfo::from("test");
+        shell
+            .run_string(
+                "g() { block; }; f() { own-return-trap; g; }",
+                &source,
+                &params,
+            )
+            .await?;
+
+        {
+            let mut call = std::pin::pin!(shell.run_string("f", &source, &params));
+            assert!(
+                futures::poll!(call.as_mut()).is_pending(),
+                "the call of `f` returned"
+            );
+        }
+        assert!(!shell.traps().handles(TrapSignal::Return));
+
+        shell.return_to_top_level();
+
+        let return_trap = shell.traps().get_handler(TrapSignal::Return);
+        assert_eq!(
+            return_trap.map(|handler| handler.command.as_str()),
+            Some("echo f")
+        );
+        assert!(shell.return_trap_saves.is_empty());
+
+        Ok(())
+    }
+
     #[tokio::test]
     async fn unset_env_str_contract_is_independent_of_ifs_default() -> Result<(), error::Error> {
         let mut shell = Shell::builder()
