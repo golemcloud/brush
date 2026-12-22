@@ -1026,21 +1026,29 @@ fn special_builtin_failed(name: &str, result: &ExecutionResult) -> bool {
     }
 }
 
-/// Runs handlers for caught signals that arrived while the current command ran. Returns the
-/// handler's result when it changes control flow (for example `exit`). A signal whose own
-/// handler is running waits for it to return.
+/// Whether the handler of caught signal `signal` is running, so that its next delivery waits
+/// for it to return.
 #[cfg(target_arch = "wasm32")]
-pub(crate) async fn deliver_pending_traps<SE: extensions::ShellExtensions>(
+pub fn trap_running<SE: extensions::ShellExtensions>(shell: &Shell<SE>, signal: u8) -> bool {
+    crate::traps::TrapSignal::try_from(i32::from(signal))
+        .is_ok_and(|signal| shell.call_stack().is_trap_signal_active(signal))
+}
+
+/// Runs handlers for caught signals that arrived while the current command ran.
+///
+/// Returns the handler's result when it changes control flow (for example `exit`). A signal whose
+/// own handler is running waits for it to return. A builtin that waits for input calls this when
+/// [`crate::execution::process::runnable_trapped_signal`] resolves, with `$?` as
+/// `triggering_status`.
+#[cfg(target_arch = "wasm32")]
+pub async fn deliver_pending_traps<SE: extensions::ShellExtensions>(
     shell: &mut Shell<SE>,
     params: &ExecutionParameters,
     triggering_status: u8,
 ) -> Result<Option<ExecutionResult>, error::Error> {
     use crate::execution::process::{self, signals};
     loop {
-        let busy = |signal: u8| {
-            crate::traps::TrapSignal::try_from(i32::from(signal))
-                .is_ok_and(|signal| shell.call_stack().is_trap_signal_active(signal))
-        };
+        let busy = |signal: u8| trap_running(shell, signal);
         let Some(signal_number) = process::take_pending_trap(busy) else {
             break;
         };
