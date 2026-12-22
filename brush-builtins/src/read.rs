@@ -146,8 +146,9 @@ impl builtins::Command for ReadCommand {
         // Convert timeout to Duration.
         let timeout = self.timeout_in_seconds.map(Duration::from_secs_f64);
 
-        // Signals whose own handler is running wait for it to return; the others run their trap
-        // while `read` waits for input.
+        // A caught signal runs its trap while `read` waits for input, except CHLD and WINCH,
+        // whose traps run after `read`, and a signal whose own handler is running: it waits for
+        // that handler to return.
         #[cfg(target_arch = "wasm32")]
         let busy: Vec<u8> = (1..=brush_core::execution::process::signals::MAX)
             .filter(|&signal| brush_core::commands::trap_running(context.shell, signal))
@@ -675,12 +676,14 @@ impl InputReader {
                     }
                 }
             });
+        // The deadline comes before input that is ready, as bash checks it before each read: a
+        // trap that outlasts it ends `read`.
         let count = if let Some(timer) = &mut self.timer {
-            match futures::future::select(read.boxed_local(), timer.as_mut()).await {
-                futures::future::Either::Left((result, _)) => result?,
-                futures::future::Either::Right(_) => {
+            match futures::future::select(timer.as_mut(), read.boxed_local()).await {
+                futures::future::Either::Left(_) => {
                     return Err(std::io::ErrorKind::TimedOut.into());
                 }
+                futures::future::Either::Right((result, _)) => result?,
             }
         } else {
             read.await?

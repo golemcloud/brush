@@ -40,6 +40,8 @@ pub mod signals {
     pub const CONT: u8 = 18;
     /// Uncatchable stop.
     pub const STOP: u8 = 19;
+    /// The terminal window changed size.
+    pub const WINCH: u8 = 28;
     /// The highest signal number.
     pub const MAX: u8 = 64;
 }
@@ -438,22 +440,22 @@ pub fn trapped_signal() -> impl Future<Output = u8> {
     std::future::poll_fn(|_| pending_trapped_signal().map_or(Poll::Pending, Poll::Ready))
 }
 
-/// Resolves once a caught signal other than CHLD waits for a trap safe point and `busy` does not
-/// hold it back (see [`take_pending_trap`]).
+/// Resolves once a caught signal other than CHLD and WINCH waits for a trap safe point and
+/// `busy` does not hold it back.
 ///
-/// `read` waits for it and for input at once, so the trap runs while `read` waits, as in bash. A
-/// signal whose own handler is running waits for it to return instead of waking `read` again and
-/// again.
+/// `read` waits for it and for input at once, so the trap runs while `read` waits, as in bash;
+/// `read` then runs the traps with `commands::deliver_pending_traps`. bash's `read` reads on
+/// through a child's end and a window change, and their traps run after it. A signal whose own
+/// handler is running waits for it to return instead of waking `read` again and again.
 pub fn runnable_trapped_signal(busy: impl Fn(u8) -> bool) -> impl Future<Output = ()> {
     // A delivery wakes the process's task, which polls this again.
     std::future::poll_fn(move |_| {
-        let runnable = current().is_some_and(|state| {
-            state
-                .pending
-                .borrow()
-                .iter()
-                .any(|&signal| signal != signals::CHLD && !busy(signal))
-        });
+        let runnable =
+            current().is_some_and(|state| {
+                state.pending.borrow().iter().any(|&signal| {
+                    signal != signals::CHLD && signal != signals::WINCH && !busy(signal)
+                })
+            });
         if runnable {
             Poll::Ready(())
         } else {
@@ -1219,7 +1221,7 @@ mod tests {
     }
 
     #[test]
-    fn a_waiter_wakes_only_for_a_trap_that_can_run() {
+    fn a_waiter_is_ready_only_for_a_trap_that_can_run() {
         run(async {
             let table = ProcessTable::new(10, 11);
             let pid = table.allocate(10, "reading".into());
@@ -1227,13 +1229,16 @@ mod tests {
                 (signals::TERM, PipeDisposition::Caught),
                 (signals::HUP, PipeDisposition::Caught),
                 (signals::CHLD, PipeDisposition::Caught),
+                (signals::WINCH, PipeDisposition::Caught),
             ]);
             let result = run_numbered_process(&table, pid, dispositions, async {
-                // TERM's handler is running, and a child's end does not end a wait.
+                // TERM's handler is running, and neither a child's end nor a window change ends
+                // a wait.
                 let mut waiter =
                     std::pin::pin!(runnable_trapped_signal(|signal| signal == signals::TERM));
                 assert!(signal_process(&table, pid, signals::TERM));
                 child_exited();
+                assert!(signal_process(&table, pid, signals::WINCH));
                 assert!(futures::poll!(waiter.as_mut()).is_pending());
                 assert!(signal_process(&table, pid, signals::HUP));
                 assert!(futures::poll!(waiter.as_mut()).is_ready());
