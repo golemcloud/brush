@@ -391,3 +391,11 @@ cases:
     stdin: |
       declare -a myarray=(
       )
+
+  - name: "Parenthesized arithmetic in array index assignment"
+    stdin: |
+      c[(1)]=x
+      declare -p c
+      i=1
+      d[(i+1)*2]=y
+      declare -p d
