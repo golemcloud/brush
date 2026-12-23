@@ -2031,7 +2031,7 @@ impl Execute for ast::SelectClauseCommand {
         shell: &mut Shell<impl extensions::ShellExtensions>,
         params: &ExecutionParameters,
     ) -> Result<ExecutionResult, error::Error> {
-        use futures::io::{AsyncReadExt, AsyncWriteExt};
+        use futures::io::AsyncWriteExt;
 
         let values = if let Some(unexpanded_values) = &self.values {
             expand_words(shell, params, unexpanded_values).await?
@@ -2060,23 +2060,15 @@ impl Execute for ast::SelectClauseCommand {
             stderr.async_io().write_all(prompt.as_bytes()).await?;
             stderr.async_io().flush().await?;
 
-            // One line, a byte at a time, so later readers see the rest of the input.
-            let mut stdin = params.stdin(shell);
-            let mut line = Vec::new();
-            let mut ended = true;
-            let mut byte = [0];
-            while stdin.async_io().read(&mut byte).await? == 1 {
-                ended = false;
-                if byte[0] == b'\n' {
+            let line = match read_select_reply(shell, params).await? {
+                std::ops::ControlFlow::Continue(Some(line)) => line,
+                std::ops::ControlFlow::Continue(None) => {
+                    params.stdout(shell).async_io().write_all(b"\n").await?;
+                    result = ExecutionResult::general_error();
                     break;
                 }
-                line.push(byte[0]);
-            }
-            if ended {
-                params.stdout(shell).async_io().write_all(b"\n").await?;
-                result = ExecutionResult::general_error();
-                break;
-            }
+                std::ops::ControlFlow::Break(outcome) => return Ok(outcome),
+            };
             let reply = String::from_utf8_lossy(&line).into_owned();
             shell.env_mut().update_or_add(
                 "REPLY",
@@ -2122,6 +2114,64 @@ impl Execute for ast::SelectClauseCommand {
 
         shell.set_last_exit_status(result.exit_code.into());
         Ok(result)
+    }
+}
+
+/// Reads `select`'s reply: one line, a byte at a time, so later readers see the rest of the
+/// input. `None` at the end of the input. A caught signal runs its trap while `select` waits, as
+/// `read` does: all but CHLD and WINCH, and a signal whose own handler is running. The handler
+/// sees `$?` of the command before `select`, as in bash. Unless it changes control flow, which
+/// ends `select` with its result, `select` keeps what it has read of the reply and reads on.
+#[cfg_attr(
+    not(target_arch = "wasm32"),
+    allow(
+        clippy::needless_pass_by_ref_mut,
+        reason = "traps run while WASM input is awaited"
+    )
+)]
+async fn read_select_reply(
+    shell: &mut Shell<impl extensions::ShellExtensions>,
+    params: &ExecutionParameters,
+) -> Result<std::ops::ControlFlow<ExecutionResult, Option<Vec<u8>>>, error::Error> {
+    use futures::io::AsyncReadExt;
+
+    let mut stdin = params.stdin(shell);
+    let mut line = Vec::new();
+    let mut byte = [0];
+    #[cfg(target_arch = "wasm32")]
+    let busy: Vec<u8> = (1..=crate::execution::process::signals::MAX)
+        .filter(|&signal| crate::commands::trap_running(shell, signal))
+        .collect();
+    loop {
+        #[cfg(target_arch = "wasm32")]
+        let count = {
+            let trapped = std::pin::pin!(crate::execution::process::runnable_trapped_signal(
+                |signal| busy.contains(&signal)
+            ));
+            match futures::future::select(stdin.async_io().read(&mut byte), trapped).await {
+                futures::future::Either::Left((count, _)) => count?,
+                futures::future::Either::Right(((), _)) => {
+                    let status = shell.last_exit_status();
+                    if let Some(outcome) =
+                        crate::commands::deliver_pending_traps(shell, params, status).await?
+                    {
+                        return Ok(std::ops::ControlFlow::Break(outcome));
+                    }
+                    continue;
+                }
+            }
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let count = stdin.async_io().read(&mut byte).await?;
+        if count != 1 {
+            return Ok(std::ops::ControlFlow::Continue(
+                (!line.is_empty()).then_some(line),
+            ));
+        }
+        if byte[0] == b'\n' {
+            return Ok(std::ops::ControlFlow::Continue(Some(line)));
+        }
+        line.push(byte[0]);
     }
 }
 
