@@ -1,5 +1,6 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::Read;
+use std::ops::ControlFlow;
 
 use clap::Parser;
 
@@ -66,7 +67,7 @@ impl builtins::Command for MapFileCommand {
 
     async fn execute<SE: brush_core::ShellExtensions>(
         &self,
-        context: brush_core::ExecutionContext<'_, SE>,
+        mut context: brush_core::ExecutionContext<'_, SE>,
     ) -> Result<brush_core::ExecutionResult, Self::Error> {
         if !brush_core::env::valid_variable_name(&self.array_var_name) {
             context.report(format_args!(
@@ -123,7 +124,10 @@ impl builtins::Command for MapFileCommand {
         }
 
         let results = match context.try_fd(fd) {
-            Some(input_file) => self.read_entries(input_file).await?,
+            Some(input_file) => match self.read_entries(&mut context, input_file).await? {
+                ControlFlow::Continue(entries) => entries,
+                ControlFlow::Break(outcome) => return Ok(outcome),
+            },
             None if self.fd.is_some() => {
                 context.report(format_args!(
                     "{fd}: invalid file descriptor: Bad file descriptor"
@@ -181,30 +185,58 @@ impl MapFileCommand {
         }
     }
 
-    async fn read_entries(
+    /// The lines read; or the result of a trap that changed control flow while `mapfile` waited,
+    /// which ends `mapfile`.
+    #[cfg_attr(
+        not(target_arch = "wasm32"),
+        allow(
+            unused_variables,
+            clippy::needless_pass_by_ref_mut,
+            reason = "traps run while WASM input is awaited"
+        )
+    )]
+    async fn read_entries<SE: brush_core::ShellExtensions>(
         &self,
+        context: &mut brush_core::ExecutionContext<'_, SE>,
         mut input_file: brush_core::openfiles::OpenFile,
-    ) -> Result<variables::ArrayLiteral, brush_core::Error> {
+    ) -> Result<ControlFlow<ExecutionResult, variables::ArrayLiteral>, brush_core::Error> {
         let _term_mode = setup_terminal_settings(&input_file)?;
-        let mut lines = Lines::new(&input_file, self);
+        let mut lines = Lines::new(
+            &input_file,
+            self,
+            #[cfg(target_arch = "wasm32")]
+            busy_signals(context.shell),
+        );
         let mut entries = vec![];
         let max_count: usize = self.max_count.try_into()?;
         while max_count == 0 || entries.len() < max_count {
-            let Some(line) = lines.next(&mut input_file).await? else {
-                break;
+            let line = match lines.next(&mut input_file).await? {
+                Next::Line(line) => line,
+                Next::End => break,
+                #[cfg(target_arch = "wasm32")]
+                Next::Signal => {
+                    if let Some(outcome) = run_traps(context).await? {
+                        return Ok(ControlFlow::Break(outcome));
+                    }
+                    continue;
+                }
             };
             // The line itself is already held; its element in the array is still to come.
             brush_core::memory::reserve_push(&entries, brush_core::memory::ELEMENT_BYTES)?;
             entries.push((None, line));
         }
-        Ok(variables::ArrayLiteral(entries))
+        Ok(ControlFlow::Continue(variables::ArrayLiteral(entries)))
     }
 
     /// Reads as bash does with `-C CALLBACK`: every `-c` lines, before it assigns a line, bash
     /// evaluates the callback with the line's index and the line (quoted) appended.
     async fn read_with_callback<SE: brush_core::ShellExtensions>(
         &self,
-        context: brush_core::ExecutionContext<'_, SE>,
+        #[cfg_attr(
+            not(target_arch = "wasm32"),
+            allow(unused_mut, reason = "traps run while WASM input is awaited")
+        )]
+        mut context: brush_core::ExecutionContext<'_, SE>,
         mut input_file: brush_core::openfiles::OpenFile,
         callback: &str,
         origin: Option<i64>,
@@ -220,13 +252,26 @@ impl MapFileCommand {
                 env::EnvironmentScope::Global,
             )?;
         }
-        let mut lines = Lines::new(&input_file, self);
+        let mut lines = Lines::new(
+            &input_file,
+            self,
+            #[cfg(target_arch = "wasm32")]
+            busy_signals(context.shell),
+        );
         let max_count: i64 = self.max_count;
         let mut index = origin.unwrap_or(0);
         let mut count: i64 = 0;
         while max_count == 0 || count < max_count {
-            let Some(line) = lines.next(&mut input_file).await? else {
-                break;
+            let line = match lines.next(&mut input_file).await? {
+                Next::Line(line) => line,
+                Next::End => break,
+                #[cfg(target_arch = "wasm32")]
+                Next::Signal => {
+                    if let Some(outcome) = run_traps(&mut context).await? {
+                        return Ok(outcome);
+                    }
+                    continue;
+                }
             };
             count += 1;
             if count % self.callback_group_size == 0 {
@@ -258,6 +303,17 @@ impl MapFileCommand {
     }
 }
 
+/// What [`Lines::next`] reads.
+enum Next {
+    Line(String),
+    /// The end of the input.
+    End,
+    /// A caught signal whose trap is to run. The part of the line read so far is kept, and the
+    /// next read goes on from it.
+    #[cfg(target_arch = "wasm32")]
+    Signal,
+}
+
 /// The lines `mapfile` reads: `-s` lines skipped, `-t` delimiters removed.
 struct Lines {
     delimiter: u8,
@@ -265,19 +321,32 @@ struct Lines {
     terminal: bool,
     to_skip: i64,
     remove_delimiter: bool,
+    /// The part of a line read before a caught signal.
+    held: Vec<u8>,
+    /// The signals whose own handler is running, which wait for it to return.
+    #[cfg(target_arch = "wasm32")]
+    busy: Vec<u8>,
 }
 
 impl Lines {
-    fn new(input_file: &brush_core::openfiles::OpenFile, command: &MapFileCommand) -> Self {
+    fn new(
+        input_file: &brush_core::openfiles::OpenFile,
+        command: &MapFileCommand,
+        #[cfg(target_arch = "wasm32")] busy: Vec<u8>,
+    ) -> Self {
         Self {
             delimiter: command.delimiter(),
             terminal: input_file.is_terminal(),
             to_skip: command.skip_count,
             remove_delimiter: command.remove_delimiter,
+            held: Vec::new(),
+            #[cfg(target_arch = "wasm32")]
+            busy,
         }
     }
 
-    /// The next line, or `None` at the end of the input.
+    /// The next line, or the end of the input; on WASM also a caught signal that waits for its
+    /// trap.
     #[cfg_attr(
         not(target_arch = "wasm32"),
         allow(clippy::unused_async, reason = "WASM pipe input is awaited")
@@ -285,14 +354,33 @@ impl Lines {
     async fn next(
         &mut self,
         input_file: &mut brush_core::openfiles::OpenFile,
-    ) -> Result<Option<String>, brush_core::Error> {
+    ) -> Result<Next, brush_core::Error> {
         let mut buf = [0u8; 1];
         loop {
-            let mut line = vec![];
+            let mut line = std::mem::take(&mut self.held);
             let mut saw_delimiter = false;
             loop {
                 #[cfg(target_arch = "wasm32")]
-                let read = futures::io::AsyncReadExt::read(input_file.async_io(), &mut buf).await;
+                let read = {
+                    let busy = &self.busy;
+                    let trapped =
+                        std::pin::pin!(brush_core::execution::process::runnable_trapped_signal(
+                            |signal| busy.contains(&signal)
+                        ));
+                    // A caught signal ends the wait as it ends a blocking read(2), with EINTR.
+                    match futures::future::select(
+                        futures::io::AsyncReadExt::read(input_file.async_io(), &mut buf),
+                        trapped,
+                    )
+                    .await
+                    {
+                        futures::future::Either::Left((read, _)) => read,
+                        futures::future::Either::Right(((), _)) => {
+                            self.held = line;
+                            return Ok(Next::Signal);
+                        }
+                    }
+                };
                 #[cfg(not(target_arch = "wasm32"))]
                 let read = input_file.read(&mut buf);
                 match read {
@@ -314,7 +402,7 @@ impl Lines {
             }
 
             if line.is_empty() && !saw_delimiter {
-                return Ok(None);
+                return Ok(Next::End);
             }
 
             if self.to_skip > 0 {
@@ -332,9 +420,30 @@ impl Lines {
             }
 
             // Bytes that are not UTF-8 are kept (see `rawbytes`).
-            return Ok(Some(brush_core::rawbytes::decode_vec(line)));
+            return Ok(Next::Line(brush_core::rawbytes::decode_vec(line)));
         }
     }
+}
+
+/// The signals whose own handler is running. A caught signal runs its trap while `mapfile` waits
+/// for input, as in `read`: all but CHLD and WINCH, and these, which wait for their handler to
+/// return.
+#[cfg(target_arch = "wasm32")]
+fn busy_signals<SE: brush_core::ShellExtensions>(shell: &brush_core::Shell<SE>) -> Vec<u8> {
+    (1..=brush_core::execution::process::signals::MAX)
+        .filter(|&signal| brush_core::commands::trap_running(shell, signal))
+        .collect()
+}
+
+/// Runs the traps of the caught signals that wait, as `read` does while it waits. The handler
+/// sees `$?` of the command before `mapfile`, as in bash. Returns the handler's result when it
+/// changes control flow, as `exit` does.
+#[cfg(target_arch = "wasm32")]
+async fn run_traps<SE: brush_core::ShellExtensions>(
+    context: &mut brush_core::ExecutionContext<'_, SE>,
+) -> Result<Option<ExecutionResult>, brush_core::Error> {
+    let status = context.shell.last_exit_status();
+    brush_core::commands::deliver_pending_traps(context.shell, &context.params, status).await
 }
 
 fn setup_terminal_settings(
