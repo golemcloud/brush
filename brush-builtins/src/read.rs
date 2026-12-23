@@ -146,6 +146,14 @@ impl builtins::Command for ReadCommand {
         // Convert timeout to Duration.
         let timeout = self.timeout_in_seconds.map(Duration::from_secs_f64);
 
+        // A caught signal runs its trap while `read` waits for input, except CHLD and WINCH,
+        // whose traps run after `read`, and a signal whose own handler is running: it waits for
+        // that handler to return.
+        #[cfg(target_arch = "wasm32")]
+        let busy: Vec<u8> = (1..=brush_core::execution::process::signals::MAX)
+            .filter(|&signal| brush_core::commands::trap_running(context.shell, signal))
+            .collect();
+
         let read_result = match self
             .read_line(
                 input_stream,
@@ -153,6 +161,19 @@ impl builtins::Command for ReadCommand {
                 timeout,
                 #[cfg(target_arch = "wasm32")]
                 context.shell.execution_services(),
+                #[cfg(target_arch = "wasm32")]
+                busy,
+                #[cfg(target_arch = "wasm32")]
+                async || {
+                    // The handler sees `$?` of the command before `read`, as in bash.
+                    let status = context.shell.last_exit_status();
+                    brush_core::commands::deliver_pending_traps(
+                        context.shell,
+                        &context.params,
+                        status,
+                    )
+                    .await
+                },
             )
             .await
         {
@@ -175,20 +196,20 @@ impl builtins::Command for ReadCommand {
         let skip_ifs_splitting = self.return_after_n_chars_no_delimiter.is_some();
 
         // Extract the input line and determine exit code based on result.
-        let (input_line, result) = match &read_result {
-            ReadResult::Line(line) => (Some(line.clone()), brush_core::ExecutionResult::success()),
-            ReadResult::Eof(Some(line)) => (
-                Some(line.clone()),
-                brush_core::ExecutionResult::general_error(),
-            ),
+        let (input_line, result) = match read_result {
+            ReadResult::Line(line) => (Some(line), brush_core::ExecutionResult::success()),
+            ReadResult::Eof(Some(line)) => {
+                (Some(line), brush_core::ExecutionResult::general_error())
+            }
             ReadResult::Eof(None) | ReadResult::Interrupted | ReadResult::InputNotReady => {
                 (None, brush_core::ExecutionResult::general_error())
             }
-            ReadResult::TimedOut(partial) => (
-                partial.clone(),
-                brush_core::ExecutionResult::new(TIMEOUT_EXIT_CODE),
-            ),
+            ReadResult::TimedOut(partial) => {
+                (partial, brush_core::ExecutionResult::new(TIMEOUT_EXIT_CODE))
+            }
             ReadResult::InputReady => (None, brush_core::ExecutionResult::success()),
+            #[cfg(target_arch = "wasm32")]
+            ReadResult::Stopped(outcome) => return Ok(outcome),
         };
 
         // A circular name reference warns as bash's lookups of it do: an array once, a variable
@@ -458,6 +479,10 @@ enum ReadResult {
     InputReady,
     /// For `-t 0`: no input immediately available (exit 1).
     InputNotReady,
+    /// A trap that ran while `read` waited changed control flow (`exit`, `return`): `read` ends
+    /// with the handler's result.
+    #[cfg(target_arch = "wasm32")]
+    Stopped(brush_core::ExecutionResult),
 }
 
 /// Helper struct that encapsulates the state for reading input character by character.
@@ -493,6 +518,10 @@ enum InputEvent {
     CtrlC,
     /// Ctrl+D was pressed.
     CtrlD,
+    /// A caught signal arrived while `read` waited for input: its trap runs before `read` reads
+    /// on.
+    #[cfg(target_arch = "wasm32")]
+    Signal,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -600,6 +629,8 @@ struct InputReader {
     bytes: VecDeque<u8>,
     /// Whether the input is a terminal, where Ctrl+C and Ctrl+D are keys, not characters.
     terminal: bool,
+    /// Caught signals that do not end a wait for input, because their own handler is running.
+    busy: Vec<u8>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -609,6 +640,7 @@ impl InputReader {
         timeout: Option<Duration>,
         _term_mode: Option<brush_core::terminal::AutoModeGuard>,
         services: brush_core::execution::ExecutionServices,
+        busy: Vec<u8>,
     ) -> Self {
         Self {
             terminal: input.is_terminal(),
@@ -618,6 +650,7 @@ impl InputReader {
                 .map(|time| (services.sleep)(time)),
             pending: VecDeque::new(),
             bytes: VecDeque::new(),
+            busy,
         }
     }
     fn check_input_available(&self) -> bool {
@@ -629,13 +662,28 @@ impl InputReader {
             return Ok(Some(byte));
         }
         let mut byte = [0];
-        let read = self.input.async_io().read(&mut byte);
+        let busy = &self.busy;
+        let trapped = std::pin::pin!(brush_core::execution::process::runnable_trapped_signal(
+            |signal| busy.contains(&signal)
+        ));
+        // A caught signal ends the wait as it ends a blocking read(2), with EINTR.
+        let read =
+            futures::future::select(self.input.async_io().read(&mut byte), trapped).map(|first| {
+                match first {
+                    futures::future::Either::Left((result, _)) => result,
+                    futures::future::Either::Right(((), _)) => {
+                        Err(std::io::ErrorKind::Interrupted.into())
+                    }
+                }
+            });
+        // The deadline comes before input that is ready, as bash checks it before each read: a
+        // trap that outlasts it ends `read`.
         let count = if let Some(timer) = &mut self.timer {
-            match futures::future::select(read.boxed_local(), timer.as_mut()).await {
-                futures::future::Either::Left((result, _)) => result?,
-                futures::future::Either::Right(_) => {
+            match futures::future::select(timer.as_mut(), read.boxed_local()).await {
+                futures::future::Either::Left(_) => {
                     return Err(std::io::ErrorKind::TimedOut.into());
                 }
+                futures::future::Either::Right((result, _)) => result?,
             }
         } else {
             read.await?
@@ -652,6 +700,9 @@ impl InputReader {
                 Ok(None) => return Ok(InputEvent::Eof),
                 Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
                     return Ok(InputEvent::Timeout);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                    return Ok(InputEvent::Signal);
                 }
                 Err(error) => return Err(error.into()),
             };
@@ -672,6 +723,13 @@ impl InputReader {
                     }
                     Ok(None) => break,
                     Err(error) if error.kind() == std::io::ErrorKind::TimedOut => break,
+                    // The sequence is read again once the trap has run.
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                        for byte in encoded.into_iter().rev() {
+                            self.bytes.push_front(byte);
+                        }
+                        return Ok(InputEvent::Signal);
+                    }
                     Err(error) => return Err(error.into()),
                 }
             }
@@ -750,6 +808,10 @@ struct LineReaderConfig {
 async fn read_line_with_reader(
     reader: &mut InputReader,
     config: &LineReaderConfig,
+    #[cfg(target_arch = "wasm32")] mut run_traps: impl AsyncFnMut() -> Result<
+        Option<brush_core::ExecutionResult>,
+        brush_core::Error,
+    >,
 ) -> Result<ReadResult, brush_core::Error> {
     let mut line = String::new();
     // Tracked alongside `line`, which is a `String`: the limit counts characters, and
@@ -797,6 +859,15 @@ async fn read_line_with_reader(
 
             InputEvent::CtrlC => {
                 return Ok(ReadResult::Interrupted);
+            }
+
+            // The trap runs now, as in bash. Unless it changes control flow, `read` keeps what
+            // it has read and reads on.
+            #[cfg(target_arch = "wasm32")]
+            InputEvent::Signal => {
+                if let Some(outcome) = run_traps().await? {
+                    return Ok(ReadResult::Stopped(outcome));
+                }
             }
 
             InputEvent::CtrlD => {
@@ -886,6 +957,11 @@ impl ReadCommand {
         mut stderr_file: brush_core::openfiles::OpenFile,
         timeout: Option<Duration>,
         #[cfg(target_arch = "wasm32")] services: brush_core::execution::ExecutionServices,
+        #[cfg(target_arch = "wasm32")] busy: Vec<u8>,
+        #[cfg(target_arch = "wasm32")] run_traps: impl AsyncFnMut() -> Result<
+            Option<brush_core::ExecutionResult>,
+            brush_core::Error,
+        >,
     ) -> Result<ReadResult, brush_core::Error> {
         let term_mode = self.setup_terminal_settings(&input_file)?;
 
@@ -933,6 +1009,8 @@ impl ReadCommand {
             term_mode,
             #[cfg(target_arch = "wasm32")]
             services,
+            #[cfg(target_arch = "wasm32")]
+            busy,
         );
 
         // Handle -t 0 special case: just check if input is available without reading.
@@ -952,7 +1030,13 @@ impl ReadCommand {
             terminal,
         };
 
-        read_line_with_reader(&mut reader, &config).await
+        read_line_with_reader(
+            &mut reader,
+            &config,
+            #[cfg(target_arch = "wasm32")]
+            run_traps,
+        )
+        .await
     }
 
     fn setup_terminal_settings(
